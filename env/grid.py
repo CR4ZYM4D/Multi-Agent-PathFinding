@@ -8,21 +8,18 @@ import hashlib
 class CellType(IntEnum):
     FREE = 0
     WALL = 1
-    PICK_STATION = 2
-    DROP_POINT = 3
-    END_SPOT = 4
-    HOLDING_CELL = 5
+    END_SPOT = 2
+    HOLDING_CELL = 3
 
 
-OBSTACLE_TYPES = frozenset({CellType.WALL})
 WALKABLE_TYPES = frozenset({
     CellType.FREE,
-    CellType.PICK_STATION,
-    CellType.DROP_POINT,
     CellType.END_SPOT,
     CellType.HOLDING_CELL,
 })
 
+def walkable_mask(cells: np.ndarray) -> np.ndarray:
+    return np.isin(cells, list(WALKABLE_TYPES))
 
 CARDINAL_DELTAS: tuple[tuple[int, int], ...] = (
     (-1, 0),
@@ -56,6 +53,7 @@ class Grid:
 
     # layout id for map and target hashing
     layout_id: str = field(init = False, repr = False)
+    topo_id: str = field(init = False, repr = False)
 
     def __post_init__(self) -> None:
 
@@ -73,10 +71,13 @@ class Grid:
 
         self.layout_id = hashlib.blake2b(self.cells.tobytes() + f"{self.height}x{self.width}".encode(), digest_size=8).hexdigest()
 
+
         # verify fov size and rebuild mask grids
         if self.fov_size % 2 == 0 or self.fov_size < 1:
             raise ValueError(f"fov_size must be a positive odd integer, got {self.fov_size}")
         self.rebuild_caches()
+
+        self.topo_id = hashlib.blake2b(self.walkable_cells.tobytes() + f"{self.height}x{self.width}".encode(), digest_size=8).hexdigest()
 
     @property
     def pad_width(self) -> int:
@@ -85,8 +86,6 @@ class Grid:
     def rebuild_caches(self) -> None:
         """Rebuild special-cell lists and the obstacle-padded array."""
         special_types = (
-            CellType.PICK_STATION,
-            CellType.DROP_POINT,
             CellType.END_SPOT,
             CellType.HOLDING_CELL,
         )
@@ -108,8 +107,8 @@ class Grid:
 
         self.padded_cells.setflags(write=False)
 
-        self.padded_walkable_cells = np.isin(self.padded_cells, list(WALKABLE_TYPES))
-        self.walkable_cells = np.isin(self.cells, list(WALKABLE_TYPES))
+        self.padded_walkable_cells = walkable_mask(self.padded_cells)
+        self.walkable_cells = walkable_mask(self.cells)
         self.blocked_cells = np.logical_not(self.walkable_cells)
         self.padded_blocked_cells = np.logical_not(self.padded_walkable_cells)
 
