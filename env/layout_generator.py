@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 import numpy as np
 from third_party.pogema_generators import maze_generator, warehouse_generator
-from pogema import pogema_v0, GridConfig, SvgAnimation
+from pogema import pogema_v0, GridConfig, SvgAnimation # type: ignore[import-untyped]
 from env.grid import Grid
 
 class Style(IntEnum):
@@ -59,21 +59,40 @@ def convert_to_grid():
 
 def build_warehouse(params: LayoutParams, seed: int):
     
-    if any(getattr(params, field) for field in warehouse_inputs) is None:
+    if any(getattr(params, field) is None for field in warehouse_inputs):
         raise ValueError("Insufficient params given to build warehouse!!!")
-    
+
+    assert params.wall_width is not None
+    assert params.wall_height is not None
+    assert params.walls_in_row is not None
+    assert params.walls_rows is not None
+    assert params.bottom_gap is not None
+    assert params.horizontal_gap is not None
+    assert params.vertical_gap is not None
+
     config = warehouse_generator.WarehouseConfig(params.wall_width, params.wall_height, params.walls_in_row, params.walls_rows, params.bottom_gap, params.horizontal_gap, params.vertical_gap)
 
     grid = warehouse_generator.generate_warehouse(config)
 
+    # since all points in warehouse are guaranteed to be reachable
+    # we can directly start with target and starting spot placements
 
+    # check if free cell count satisfies the total free cell conditions (TBD: Awasthi) 
 
 def build_maze(params: LayoutParams, seed: int):
 
-    if any(getattr(params, field) for field in maze_inputs) is None:
+    if any(getattr(params, field) is None for field in maze_inputs):
         raise ValueError("Insufficient inputs given for building maze")
 
+    assert params.width is not None
+    assert params.height is not None
+    assert params.obstacle_density is not None
+    assert params.wall_components is not None
+    assert params.go_straight is not None
+
     grid = maze_generator.MazeGenerator.generate_maze(params.width, params.height, params.obstacle_density, params.wall_components, params.go_straight, seed)
+
+    # fill off any area which is unreachable and check if free cell count satisfies the total free cell conditions (TBD: Awasthi)
 
 def build_random(params: LayoutParams, seed: int):
     pass
