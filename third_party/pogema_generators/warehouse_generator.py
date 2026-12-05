@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from third_party.pogema_generators.generator_utils import maps_dict_to_yaml
+#from third_party.pogema_generators.generator_utils import maps_dict_to_yaml
 
 
 @dataclass

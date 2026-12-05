@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from enum import IntEnum
 import numpy as np
+from third_party.pogema_generators import maze_generator, warehouse_generator
 from pogema import pogema_v0, GridConfig, SvgAnimation
 from env.grid import Grid
 
@@ -21,8 +22,34 @@ class LayoutParams:
     max_retries: int
     obstacle_density: float
     max_fill: int
-    wall_off_switch: bool = False
 
+    # warehouse layout params
+    wall_width: int | None = None
+    wall_height: int | None = None
+    walls_in_row: int | None = None
+    walls_rows: int | None = None
+    bottom_gap: int | None = None
+    horizontal_gap: int | None = None
+    vertical_gap: int| None = None
+
+    # maze specific layout params
+    wall_components: int | None = None
+    go_straight: float | None = None 
+
+    fill_closed_regions: bool = True    
+
+
+warehouse_inputs = ("wall_width",
+                    "wall_height",
+                    "walls_in_row",
+                    "walls_rows",
+                    "bottom_gap",
+                    "horizontal_gap",
+                    "vertical_gap"
+                    )
+
+maze_inputs = ("wall_components",
+               "go_straight")
 
 def is_reachable():
     pass
@@ -31,10 +58,22 @@ def convert_to_grid():
     pass
 
 def build_warehouse(params: LayoutParams, seed: int):
-    pass
+    
+    if any(getattr(params, field) for field in warehouse_inputs) is None:
+        raise ValueError("Insufficient params given to build warehouse!!!")
+    
+    config = warehouse_generator.WarehouseConfig(params.wall_width, params.wall_height, params.walls_in_row, params.walls_rows, params.bottom_gap, params.horizontal_gap, params.vertical_gap)
+
+    grid = warehouse_generator.generate_warehouse(config)
+
+
 
 def build_maze(params: LayoutParams, seed: int):
-    pass
+
+    if any(getattr(params, field) for field in maze_inputs) is None:
+        raise ValueError("Insufficient inputs given for building maze")
+
+    grid = maze_generator.MazeGenerator.generate_maze(params.width, params.height, params.obstacle_density, params.wall_components, params.go_straight, seed)
 
 def build_random(params: LayoutParams, seed: int):
     pass
