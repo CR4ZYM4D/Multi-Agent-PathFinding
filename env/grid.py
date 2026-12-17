@@ -4,12 +4,14 @@ import json
 from pathlib import Path
 import numpy as np
 import hashlib
+import matplotlib.pyplot as plt
 
 class CellType(IntEnum):
     FREE = 0
     WALL = 1
-    END_SPOT = 2
-    HOLDING_CELL = 3
+    ITEM_CELL = 2 
+    END_SPOT = 3
+    HOLDING_CELL = 4
 
 
 WALKABLE_TYPES = frozenset({

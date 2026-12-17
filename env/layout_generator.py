@@ -5,6 +5,8 @@ from third_party.pogema_generators import maze_generator, warehouse_generator
 from pogema import pogema_v0, GridConfig, SvgAnimation # type: ignore[import-untyped]
 from collections import deque
 from env.grid import CARDINAL_DELTAS, CellType, Grid
+import matplotlib.pyplot as plt
+from collections import defaultdict
 
 class Style(IntEnum):
     WAREHOUSE = 0
@@ -13,6 +15,8 @@ class Style(IntEnum):
 
 @dataclass(eq = False, frozen= True)
 class LayoutParams:
+
+    """dataclass consisting of all params that might be needed for building grid of a particular type be it warehouse maze or random"""
 
     height: int
     width: int
@@ -60,7 +64,9 @@ def is_reachable():
 
 
 def get_valid_target_cells(grid: np.ndarray) -> np.ndarray:
+    
     """Return `(N, 2)` array of `(row, col)` cells where `grid == 1` and at least one 4-neighbor is `0`."""
+
     is_wall = grid == 1
     is_free = grid == 0
     h, w = grid.shape
@@ -76,6 +82,7 @@ def get_valid_target_cells(grid: np.ndarray) -> np.ndarray:
 
 
 def place_items(grid, num_agents: int, placement_rng: np.random.Generator)-> np.ndarray | None:
+    
     """ place the intermediate target cells or item locations in reachable wall cells by random placement from the valid target cells set """
 
     # list of valid cell indexes
@@ -87,21 +94,94 @@ def place_items(grid, num_agents: int, placement_rng: np.random.Generator)-> np.
     # select num_agents random indices from the valid cells list the elements at those indexes become the target cells
     # replace is set as false so that each agent gets a unique target cell and thus reduced collisions
     chosen_cell_indexes = placement_rng.choice(len(valid_cells), size=num_agents, replace=False)
-
     target_cells = valid_cells[chosen_cell_indexes]
 
     return target_cells
 
+
+def plot_grid_with_agent_numbers(
+    grid: Grid,
+    start_indexes: np.ndarray,
+    item_indexes: np.ndarray,
+    end_indexes: np.ndarray
+) -> None:
+
+    """function to check grid builds correctly and if needed later for verification/validation"""
+    
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.imshow(grid.cells, origin="upper")
+    ax.set_title(f"Grid {grid.layout_id} ({grid.height}x{grid.width})")
+    ax.set_xticks(np.arange(grid.width))
+    ax.set_yticks(np.arange(grid.height))
+
+    cell_labels: dict[tuple[int, int], list[str]] = defaultdict(list)
+
+    for coords in (start_indexes, item_indexes, end_indexes):
+        if coords is not None:
+            for agent_idx, (r, c) in enumerate(coords):
+                tag = str(agent_idx)
+                key = (int(r), int(c))
+                if tag not in cell_labels[key]:
+                    cell_labels[key].append(tag)
+
+    for (r, c), tags in cell_labels.items():
+        ax.text(
+            float(c),
+            float(r),
+            ",".join(tags),
+            ha="center",
+            va="center",
+            color="white",
+            fontsize=8,
+            fontweight="bold",
+            bbox=dict(
+                boxstyle="round,pad=0.15",
+                facecolor="black",
+                alpha=0.7,
+                edgecolor="none",
+            ),
+        )
+
+    plt.tight_layout()
+    plt.show()
+
+    
 def convert_to_grid(grid: np.ndarray, 
+                    params: LayoutParams,
                     start_indexes: np.ndarray, 
                     item_indexes:np.ndarray, 
                     end_indexes: np.ndarray, 
                     holding_cell_indexes: np.ndarray):
 
     """build grid dataclass item from the original default array and all cell lists"""
+   
+    cell_types = [CellType.HOLDING_CELL,
+                 CellType.ITEM_CELL,
+                 CellType.END_SPOT]
+    grid = grid.astype(np.uint8)
+
+    index_series = [holding_cell_indexes, item_indexes, end_indexes]
+   
+    for i in range(3):
+        for (r,c) in index_series[i]:
+            grid[int(r)][int(c)] = int(cell_types[i])
+
+    h,w = grid.shape
+    
+    grid_config = Grid(height = h, 
+                       width = w,
+                       cells = grid,
+                       fov_size = params.fov_size,
+                  )
+
+    return grid_config    
 
 
 def build_warehouse(params: LayoutParams, seed: int) -> np.ndarray:
+
+    """function to build a grid in warehouse layout as per the passed params and seed
+    seed is taken as input to match maze and random types but is not used in warehouse build"""
+    
     if any(getattr(params, field) is None for field in warehouse_inputs):
         raise ValueError("Insufficient params given to build warehouse!!!")
 
@@ -136,6 +216,9 @@ def build_warehouse(params: LayoutParams, seed: int) -> np.ndarray:
 
 # returns None on failure so generate_layout's retry loop can try again
 def build_maze(params: LayoutParams, seed: int) -> np.ndarray | None:
+
+    """function to build a grid in maze layout as per the passed params and seed"""
+    
     if any(getattr(params, field) is None for field in maze_inputs):
         raise ValueError("Insufficient inputs given for building maze")
 
@@ -209,10 +292,17 @@ def build_maze(params: LayoutParams, seed: int) -> np.ndarray | None:
 
 
 def build_random(params: LayoutParams, seed: int):
+
+    """function to build a grid in random layout as per the passed params and seed"""
+
     pass
 
 
-def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None):
+def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None)-> tuple[Grid, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+
+    """function to build a grid of specified style and params taking config and seed as input \n
+    ***returns*** -> tuple[Grid, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Runtime Error that no valid grid could be built
+    """
 
     # mapping of style to different layout functions
     style_map = {
@@ -286,6 +376,10 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
         end_indexes =   chosen_cells[params.agent_count: params.agent_count*2]
         holding_cell_indexes = chosen_cells[2*params.agent_count:]
 
-        return convert_to_grid(grid, start_indexes, item_indexes, end_indexes, holding_cell_indexes)
+        layout =  convert_to_grid(grid, params, start_indexes, item_indexes, end_indexes, holding_cell_indexes)
 
-raise RuntimeError("Unable to generate any valid maze or random layout please learn to choose better params")
+        plot_grid_with_agent_numbers(layout, start_indexes, item_indexes, end_indexes)
+
+        return (layout, start_indexes, item_indexes, end_indexes, holding_cell_indexes)
+
+    raise RuntimeError("Unable to generate any valid maze or random layout please learn to choose better params")
