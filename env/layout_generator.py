@@ -1,17 +1,20 @@
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from enum import IntEnum
-import numpy as np
-from third_party.pogema_generators import maze_generator, warehouse_generator
-from pogema import pogema_v0, GridConfig, SvgAnimation # type: ignore[import-untyped]
-from collections import deque
-from env.grid import CARDINAL_DELTAS, CellType, Grid
 import matplotlib.pyplot as plt
-from collections import defaultdict
+import numpy as np
+
+from env.grid import CellType, Grid
+from env.reachability import all_in_reachable, label_components, reachable_from
+from pogema import GridConfig, SvgAnimation, pogema_v0  # type: ignore[import-untyped]
+from third_party.pogema_generators import maze_generator, warehouse_generator
+
 
 class Style(IntEnum):
     WAREHOUSE = 0
     MAZE = 1
     RANDOM = 2
+
 
 @dataclass(eq = False, frozen= True)
 class LayoutParams:
@@ -56,11 +59,16 @@ warehouse_inputs = ("wall_width",
 maze_inputs = ("wall_components",
                "go_straight")
 
-def is_reachable():
+
+def is_reachable(
+    grid: np.ndarray,
+    seeds: np.ndarray,
+    cells: np.ndarray,
+) -> tuple[bool, np.ndarray]:
 
     # check if a placed cell is reachable from given random start and end positions for each agent in random layout because maze is blocked off by default and warehouse is always reachable
-    # TBD (Awasthi)
-    pass
+    reachable_mask, distances = reachable_from(grid == 0, seeds)
+    return all_in_reachable(reachable_mask, cells), distances
 
 
 def get_valid_target_cells(grid: np.ndarray) -> np.ndarray:
@@ -158,23 +166,62 @@ def convert_to_grid(grid: np.ndarray,
     cell_types = [CellType.HOLDING_CELL,
                  CellType.ITEM_CELL,
                  CellType.END_SPOT]
-    grid = grid.astype(np.uint8)
+    
+    cells = np.asarray(grid, dtype=np.uint8).copy()
 
     index_series = [holding_cell_indexes, item_indexes, end_indexes]
    
     for i in range(3):
         for (r,c) in index_series[i]:
-            grid[int(r)][int(c)] = int(cell_types[i])
+            cells[int(r)][int(c)] = int(cell_types[i])
 
-    h,w = grid.shape
+    h,w = cells.shape
     
     grid_config = Grid(height = h, 
                        width = w,
-                       cells = grid,
+                       cells = cells,
                        fov_size = params.fov_size,
                   )
 
-    return grid_config    
+    return grid_config   
+   
+    
+def _filter_largest_component(grid: np.ndarray, params: LayoutParams) -> np.ndarray | None:
+    free_val = 0
+    wall_val = 1
+
+    labels, comp_sizes = label_components(grid == free_val)
+
+    if not comp_sizes:
+        # retry : no working component exits in the grid
+        return None
+
+    # reachable region is defined as the largest 4-connected free component
+    # equal-sized largest components are tie-broken by first encounter
+    largest_idx = max(range(len(comp_sizes)), key=comp_sizes.__getitem__)
+    largest_label = largest_idx + 1
+    largest_size = comp_sizes[largest_idx]
+    unreachable_count = sum(comp_sizes) - largest_size
+
+    # when params.fill_closed_regions is False and unreachable pockets exist
+    # leave those pockets as FREE and skip the params.max_fill check
+    if unreachable_count > 0 and params.fill_closed_regions:
+        # params.max_fill is the max TOTAL number of unreachable
+        # free cells allowed to be walled off across the grid
+        # and exceeding it rejects the maze
+        if unreachable_count > params.max_fill:
+            # retry : max_fill limit exceeded
+            return None
+        grid[(labels > 0) & (labels != largest_label)] = wall_val
+
+    # "total free cell conditions" is taken strictly as meeting threshold_min_area
+    # always check against largest_size since we are only working in it
+    threshold_min_area = 3 * params.agent_count + params.holding_cell_count
+    if largest_size < threshold_min_area:
+        # retry : working area is less than threshold
+        return None
+
+    return grid
 
 
 def build_warehouse(params: LayoutParams, seed: int) -> np.ndarray:
@@ -231,71 +278,19 @@ def build_maze(params: LayoutParams, seed: int) -> np.ndarray | None:
     grid = maze_generator.MazeGenerator.generate_maze(params.width, params.height, params.obstacle_density,
                                                       params.wall_components, params.go_straight, seed)
 
-    height, width = grid.shape
-    free_val = 0
-    wall_val = 1
-
-    # 0 label means cell is uncounted and non zero means counted as part of some component
-    labels = np.zeros((height, width), dtype=np.int32)
-    comp_sizes: list[int] = []
-    label_id = 0
-
-    for r in range(height):
-        for c in range(width):
-            if grid[r, c] != free_val or labels[r, c] != 0:
-                continue
-            label_id += 1
-            labels[r, c] = label_id
-            queue: deque[tuple[int, int]] = deque([(r, c)])
-            size = 0
-            while queue:
-                cr, cc = queue.popleft()
-                size += 1
-                for dr, dc in CARDINAL_DELTAS:
-                    nr, nc = cr + dr, cc + dc
-                    if 0 <= nr < height and 0 <= nc < width:
-                        if grid[nr, nc] == free_val and labels[nr, nc] == 0:
-                            labels[nr, nc] = label_id
-                            queue.append((nr, nc))
-            comp_sizes.append(size)
-
-    if not comp_sizes:
-        # retry : no working component exits in the grid
-        return None
-
-    # reachable region is defined as the largest 4-connected free component
-    # equal-sized largest components are tie-broken by first encounter
-    largest_idx = max(range(len(comp_sizes)), key=comp_sizes.__getitem__)
-    largest_label = largest_idx + 1
-    largest_size = comp_sizes[largest_idx]
-    unreachable_count = sum(comp_sizes) - largest_size
-
-    # when params.fill_closed_regions is False and unreachable pockets exist
-    # leave those pockets as FREE and skip the params.max_fill check
-    if unreachable_count > 0 and params.fill_closed_regions:
-        # params.max_fill is the max TOTAL number of unreachable
-        # free cells allowed to be walled off across the grid
-        # and exceeding it rejects the maze
-        if unreachable_count > params.max_fill:
-            # retry : max_fill limit exceeded
-            return None
-        grid[(labels > 0) & (labels != largest_label)] = wall_val
-
-    # "total free cell conditions" is taken strictly as meeting threshold_min_area
-    # always check against largest_size since we are only working in it
-    threshold_min_area = 3 * params.agent_count + params.holding_cell_count
-    if largest_size < threshold_min_area:
-        # retry : working area is less than threshold
-        return None
-    
-    return grid
+    # component labeling, pocket filling, and area checks to _filter_largest_component
+    return _filter_largest_component(grid, params)
 
 
-def build_random(params: LayoutParams, seed: int):
+def build_random(params: LayoutParams, seed: int) -> np.ndarray | None:
 
     """function to build a grid in random layout as per the passed params and seed"""
 
-    pass
+    # random 0/1 obstacle generation and connectivity filtering
+    rng = np.random.default_rng(seed)
+    probs = rng.random((params.height, params.width))
+    grid = (probs < params.obstacle_density).astype(np.uint8)
+    return _filter_largest_component(grid, params)
 
 
 def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None)-> tuple[Grid, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -305,10 +300,11 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
     """
 
     # mapping of style to different layout functions
+    #  keyed style_map by Style enum members instead of raw ints
     style_map = {
-        0: build_warehouse, 
-        1: build_maze,
-        2: build_random
+        Style.WAREHOUSE: build_warehouse, 
+        Style.MAZE: build_maze,
+        Style.RANDOM: build_random
     }
 
     # get lower bound of map to verify, if it passes, all pass
@@ -329,9 +325,11 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
     if round(density * area) < threshold_min_area: 
         raise ValueError("Invalid arguments please verify the open area is more than enought to accomodate all agents")
 
-
-    if params.style not in Style:
-        raise ValueError("Invalid arguments please verify the map style value is in range 0 to 2 inclusive")
+    # validate style via Style(...)
+    try:
+        style = Style(params.style)
+    except ValueError as exc:
+        raise ValueError("Invalid arguments please verify the map style value is in range 0 to 2 inclusive") from exc
 
     # all checks pass build random stream generator and then map and obstacles
     attempt = 0
@@ -342,7 +340,7 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
         map_ss = np.random.SeedSequence(spawn_key=(seed, 0, attempt))
         map_seed = int(map_ss.generate_state(1, dtype = np.uint32)[0])
 
-        grid = style_map[params.style](params, map_seed)
+        grid = style_map[style](params, map_seed)
 
         if grid is None:
             attempt+=1
@@ -362,19 +360,29 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
             continue
        
         valid_cells = np.argwhere(grid == 0)
+        # cached needed_free count to reuse across the capacity check, sampling, and slicing
+        needed_free = 2 * params.agent_count + params.holding_cell_count
 
-        if len(valid_cells)< 3*params.agent_count + params.holding_cell_count:
+        if len(valid_cells) < needed_free:
             attempt+=1
             params = replace(params, obstacle_density = params.obstacle_density*0.9)
             continue
 
-        chosen_indices = placement_rng.choice(len(valid_cells), size = 2*params.agent_count+params.holding_cell_count, replace = False)
-
+        chosen_indices = placement_rng.choice(len(valid_cells), size = needed_free, replace = False)
 
         chosen_cells = valid_cells[chosen_indices]
         start_indexes = chosen_cells[:params.agent_count]
         end_indexes =   chosen_cells[params.agent_count: params.agent_count*2]
         holding_cell_indexes = chosen_cells[2*params.agent_count:]
+
+        # verify reachability of placed cells from start/holding seeds for Style.RANDOM
+        if style == Style.RANDOM:
+            seeds = np.vstack([start_indexes, holding_cell_indexes]) if len(holding_cell_indexes) else start_indexes
+            placed_cells = np.vstack([start_indexes, end_indexes, holding_cell_indexes])
+            ok, _ = is_reachable(grid, seeds, placed_cells)
+            if not ok:
+                attempt += 1
+                continue
 
         layout =  convert_to_grid(grid, params, start_indexes, item_indexes, end_indexes, holding_cell_indexes)
 
