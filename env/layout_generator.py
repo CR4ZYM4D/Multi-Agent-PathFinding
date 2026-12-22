@@ -1,12 +1,13 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from enum import IntEnum
+
 import matplotlib.pyplot as plt
 import numpy as np
+from pogema import GridConfig, SvgAnimation, pogema_v0  # type: ignore[import-untyped]
 
 from env.grid import CellType, Grid
 from env.reachability import all_in_reachable, label_components, reachable_from
-from pogema import GridConfig, SvgAnimation, pogema_v0  # type: ignore[import-untyped]
 from third_party.pogema_generators import maze_generator, warehouse_generator
 
 
@@ -71,47 +72,9 @@ def is_reachable(
     return all_in_reachable(reachable_mask, cells), distances
 
 
-def get_valid_target_cells(grid: np.ndarray) -> np.ndarray:
-    
-    """Return `(N, 2)` array of `(row, col)` cells where `grid == 1` and at least one 4-neighbor is `0`."""
-
-    is_wall = grid == 1
-    is_free = grid == 0
-    h, w = grid.shape
-
-    has_free_neighbor = np.zeros((h, w), dtype=bool)
-    has_free_neighbor[:-1, :] |= is_free[1:, :]   # down neighbor is free
-    has_free_neighbor[1:, :]  |= is_free[:-1, :]  # up neighbor is free
-    has_free_neighbor[:, :-1] |= is_free[:, 1:]   # right neighbor is free
-    has_free_neighbor[:, 1:]  |= is_free[:, :-1]  # left neighbor is free
-
-    valid_mask = is_wall & has_free_neighbor
-    return np.argwhere(valid_mask)
-
-
-def place_items(grid, num_agents: int, placement_rng: np.random.Generator)-> np.ndarray | None:
-    
-    """ place the intermediate target cells or item locations in reachable wall cells by random placement from the valid target cells set """
-
-    # list of valid cell indexes
-    valid_cells = get_valid_target_cells(grid)
-    if len(valid_cells) < num_agents: 
-        return None
-    # since we already are deterministically ensured to have all valid cells present we don't need any attempt loop
-
-    # select num_agents random indices from the valid cells list the elements at those indexes become the target cells
-    # replace is set as false so that each agent gets a unique target cell and thus reduced collisions
-    chosen_cell_indexes = placement_rng.choice(len(valid_cells), size=num_agents, replace=False)
-    target_cells = valid_cells[chosen_cell_indexes]
-
-    return target_cells
-
-
 def plot_grid_with_agent_numbers(
     grid: Grid,
-    start_indexes: np.ndarray,
-    item_indexes: np.ndarray,
-    end_indexes: np.ndarray
+    start_indexes: np.ndarray
 ) -> None:
 
     """function to check grid builds correctly and if needed later for verification/validation"""
@@ -124,9 +87,9 @@ def plot_grid_with_agent_numbers(
 
     cell_labels: dict[tuple[int, int], list[str]] = defaultdict(list)
 
-    for coords in (start_indexes, item_indexes, end_indexes):
-        if coords is not None:
-            for agent_idx, (r, c) in enumerate(coords):
+    for (r,c) in start_indexes:
+        if (r,c) is not None:
+            for agent_idx, (r, c) in enumerate(start_indexes):
                 tag = str(agent_idx)
                 key = (int(r), int(c))
                 if tag not in cell_labels[key]:
@@ -156,22 +119,19 @@ def plot_grid_with_agent_numbers(
     
 def convert_to_grid(grid: np.ndarray, 
                     params: LayoutParams,
-                    start_indexes: np.ndarray, 
-                    item_indexes:np.ndarray, 
-                    end_indexes: np.ndarray, 
+                    start_indexes: np.ndarray,  
                     holding_cell_indexes: np.ndarray):
 
     """build grid dataclass item from the original default array and all cell lists"""
    
     cell_types = [CellType.HOLDING_CELL,
-                 CellType.ITEM_CELL,
-                 CellType.END_SPOT]
+                 CellType.START_END_SPOT]
     
     cells = np.asarray(grid, dtype=np.uint8).copy()
 
-    index_series = [holding_cell_indexes, item_indexes, end_indexes]
+    index_series = [holding_cell_indexes, start_indexes]
    
-    for i in range(3):
+    for i in range(2):
         for (r,c) in index_series[i]:
             cells[int(r)][int(c)] = int(cell_types[i])
 
@@ -293,7 +253,7 @@ def build_random(params: LayoutParams, seed: int) -> np.ndarray | None:
     return _filter_largest_component(grid, params)
 
 
-def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None)-> tuple[Grid, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None)-> tuple[Grid, np.ndarray, np.ndarray]:
 
     """function to build a grid of specified style and params taking config and seed as input \n
     ***returns*** -> tuple[Grid, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Runtime Error that no valid grid could be built
@@ -352,42 +312,43 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
         placement_ss = np.random.SeedSequence(spawn_key=(placement_seed, 1, attempt))
         placement_rng = np.random.default_rng(placement_ss)
 
-        item_indexes  = place_items(grid, params.agent_count, placement_rng)
+        # item_indexes  = place_items(grid, params.agent_count, placement_rng)
         
        # if there weren't enough valid cells to make item indexes then retry with new seed 
-        if item_indexes is None:
-            attempt+=1
-            continue
+        # if item_indexes is None:
+        #     attempt+=1
+        #     continue
        
         valid_cells = np.argwhere(grid == 0)
         # cached needed_free count to reuse across the capacity check, sampling, and slicing
-        needed_free = 2 * params.agent_count + params.holding_cell_count
+        needed_free = 3 * params.agent_count + params.holding_cell_count
 
         if len(valid_cells) < needed_free:
             attempt+=1
             params = replace(params, obstacle_density = params.obstacle_density*0.9)
             continue
 
+        # only start and holding cells are plotted in layout generator so update this variable since check passed
+        needed_free = params.agent_count + params.holding_cell_count
         chosen_indices = placement_rng.choice(len(valid_cells), size = needed_free, replace = False)
 
         chosen_cells = valid_cells[chosen_indices]
         start_indexes = chosen_cells[:params.agent_count]
-        end_indexes =   chosen_cells[params.agent_count: params.agent_count*2]
-        holding_cell_indexes = chosen_cells[2*params.agent_count:]
+        holding_cell_indexes = chosen_cells[params.agent_count:]
 
         # verify reachability of placed cells from start/holding seeds for Style.RANDOM
         if style == Style.RANDOM:
             seeds = np.vstack([start_indexes, holding_cell_indexes]) if len(holding_cell_indexes) else start_indexes
-            placed_cells = np.vstack([start_indexes, end_indexes, holding_cell_indexes])
+            placed_cells = np.vstack([start_indexes,  holding_cell_indexes])
             ok, _ = is_reachable(grid, seeds, placed_cells)
             if not ok:
                 attempt += 1
                 continue
 
-        layout =  convert_to_grid(grid, params, start_indexes, item_indexes, end_indexes, holding_cell_indexes)
+        layout =  convert_to_grid(grid, params, start_indexes, holding_cell_indexes)
 
-        plot_grid_with_agent_numbers(layout, start_indexes, item_indexes, end_indexes)
+        plot_grid_with_agent_numbers(layout, start_indexes)
 
-        return (layout, start_indexes, item_indexes, end_indexes, holding_cell_indexes)
+        return (layout, start_indexes, holding_cell_indexes)
 
     raise RuntimeError("Unable to generate any valid maze or random layout please learn to choose better params")

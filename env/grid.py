@@ -10,13 +10,14 @@ class CellType(IntEnum):
     FREE = 0
     WALL = 1
     ITEM_CELL = 2 
-    END_SPOT = 3
-    HOLDING_CELL = 4
+    DROP_SPOT = 3
+    START_END_SPOT = 4
+    HOLDING_CELL = 5
 
 
 WALKABLE_TYPES = frozenset({
     CellType.FREE,
-    CellType.END_SPOT,
+    CellType.START_END_SPOT,
     CellType.HOLDING_CELL,
 })
 
@@ -88,7 +89,7 @@ class Grid:
     def rebuild_caches(self) -> None:
         """Rebuild special-cell lists and the obstacle-padded array."""
         special_types = (
-            CellType.END_SPOT,
+            CellType.START_END_SPOT,
             CellType.HOLDING_CELL,
         )
         self.special_cells = {
