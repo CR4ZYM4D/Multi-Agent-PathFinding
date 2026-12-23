@@ -119,19 +119,23 @@ def plot_grid_with_agent_numbers(
     
 def convert_to_grid(grid: np.ndarray, 
                     params: LayoutParams,
-                    start_indexes: np.ndarray,  
+                    start_indexes: np.ndarray,
+                    item_indexes: np.ndarray,
+                    drop_indexes: np.ndarray,  
                     holding_cell_indexes: np.ndarray):
 
     """build grid dataclass item from the original default array and all cell lists"""
    
     cell_types = [CellType.HOLDING_CELL,
-                 CellType.START_END_SPOT]
+                 CellType.START_END_SPOT,
+                 CellType.ITEM_CELL,
+                 CellType.DROP_SPOT]
     
     cells = np.asarray(grid, dtype=np.uint8).copy()
 
-    index_series = [holding_cell_indexes, start_indexes]
+    index_series = [holding_cell_indexes, start_indexes, item_indexes, drop_indexes]
    
-    for i in range(2):
+    for i in range(4):
         for (r,c) in index_series[i]:
             cells[int(r)][int(c)] = int(cell_types[i])
 
@@ -184,7 +188,7 @@ def _filter_largest_component(grid: np.ndarray, params: LayoutParams) -> np.ndar
     return grid
 
 
-def build_warehouse(params: LayoutParams, seed: int) -> np.ndarray:
+def build_warehouse(params: LayoutParams, seed: int) -> np.ndarray | None:
 
     """function to build a grid in warehouse layout as per the passed params and seed
     seed is taken as input to match maze and random types but is not used in warehouse build"""
@@ -214,9 +218,7 @@ def build_warehouse(params: LayoutParams, seed: int) -> np.ndarray:
     free_cells = h*w - np.count_nonzero(grid)
     if free_cells < threshold_min_area:
         # free_cells are less than threshold
-        raise ValueError(
-            f"Warehouse free cell count ({free_cells}) is below minimum required ({threshold_min_area})"
-        )
+        return None
 
     return grid
 
@@ -253,10 +255,10 @@ def build_random(params: LayoutParams, seed: int) -> np.ndarray | None:
     return _filter_largest_component(grid, params)
 
 
-def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None)-> tuple[Grid, np.ndarray, np.ndarray]:
+def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None = None)-> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
     """function to build a grid of specified style and params taking config and seed as input \n
-    ***returns*** -> tuple[Grid, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Runtime Error that no valid grid could be built
+    ***returns*** -> tuple[np.ndarray, np.ndarray, np.ndarray] | Runtime Error that no valid grid could be built
     """
 
     # mapping of style to different layout functions
@@ -345,10 +347,19 @@ def generate_layout(params: LayoutParams, seed: int, placement_seed: int | None 
                 attempt += 1
                 continue
 
-        layout =  convert_to_grid(grid, params, start_indexes, holding_cell_indexes)
+        # convert placement and holding cell values to their enum ints
+        start = int(CellType.START_END_SPOT)
+        hold = int(CellType.HOLDING_CELL)
 
-        plot_grid_with_agent_numbers(layout, start_indexes)
+        for (r,c) in start_indexes:
+            grid[r][c] = start
 
-        return (layout, start_indexes, holding_cell_indexes)
+        for (r,c) in holding_cell_indexes:
+            grid[r][c] = hold
+        # layout =  convert_to_grid(grid, params, start_indexes, holding_cell_indexes)
+
+        # plot_grid_with_agent_numbers(grid, start_indexes)
+
+        return (grid, start_indexes, holding_cell_indexes)
 
     raise RuntimeError("Unable to generate any valid maze or random layout please learn to choose better params")

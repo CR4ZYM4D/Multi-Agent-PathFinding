@@ -19,6 +19,8 @@ WALKABLE_TYPES = frozenset({
     CellType.FREE,
     CellType.START_END_SPOT,
     CellType.HOLDING_CELL,
+    CellType.ITEM_CELL, 
+    CellType.DROP_SPOT
 })
 
 def walkable_mask(cells: np.ndarray) -> np.ndarray:
