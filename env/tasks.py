@@ -4,6 +4,7 @@ from enum import IntEnum
 
 import numpy as np
 
+from env.assignment import assign_tasks_bipartite
 from env.entities import Agent
 from env.grid import CARDINAL_DELTAS, CellType
 from env.layout_generator import LayoutParams
@@ -19,18 +20,19 @@ class TaskStatus(IntEnum):
 class Task:
 
     task_id: int
-    assigned_agent_id: int
     pick_cell: Coord
     drop_cell: Coord
+    assigned_agent_id: int | None = None
     urgency: int | None = None
     deadline: int | None = None
     task_status: TaskStatus = TaskStatus.PENDING
 
 class TaskGenerator:
 
-    def __init__(self, grid: np.ndarray, params: LayoutParams, placement_seed: int):
+    def __init__(self, grid: np.ndarray, start_indexes: np.ndarray, params: LayoutParams, placement_seed: int):
 
         self.grid = grid
+        self.start_indexes = start_indexes
         self.placement_seed = placement_seed
         self.num_tasks = params.agent_count
         self.placement_ss = np.random.SeedSequence(spawn_key= (self.placement_seed, 0))
@@ -74,9 +76,35 @@ class TaskGenerator:
         drop_cell_indices =   chosen_cells[self.num_tasks:]
 
         # cast grid as those cells
-        self.grid[pickup_cell_indices[:, 0], pickup_cell_indices[:, 1]] = int(CellType.ITEM_CELL)
-        self.grid[drop_cell_indices[:, 0], drop_cell_indices[:, 1]] = int(CellType.DROP_SPOT)
+        # self.grid[pickup_cell_indices[:, 0], pickup_cell_indices[:, 1]] = int(CellType.ITEM_CELL)
+        # self.grid[drop_cell_indices[:, 0], drop_cell_indices[:, 1]] = int(CellType.DROP_SPOT)
 
         # return index arrays for convert to grid call
         return (pickup_cell_indices, drop_cell_indices)
+
+    def generate_tasks_for_training(self):
+
+        if self.num_tasks == 0: 
+            return []
+
+        pickup_indexes, drop_indexes = self.select_random_cells()
+
+        # keep replace as true so that some tasks may have equal urgency / rank
+        urgency_list = self.rng.choice(self.num_tasks, size = self.num_tasks)
+        task_list = [Task(task_id = i,
+                          pick_cell= (int(pickup_indexes[i][0]),int(pickup_indexes[i][1])), 
+                          drop_cell= (int(drop_indexes[i][0]), int(drop_indexes[i][1])),
+                          urgency= int(urgency_list[i])
+                    ) for i in range(self.num_tasks)]
         
+        assigned_list = assign_tasks_bipartite(self.grid, self.start_indexes, task_list)
+
+        if all(x is None for x in assigned_list):
+            raise ValueError("no assigned or reachable tasks found please retry")
+
+        for agent_id, task_index in enumerate(assigned_list):
+
+            if task_index is not None:
+                task_list[task_index].assigned_agent_id = agent_id
+
+        return task_list
