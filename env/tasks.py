@@ -82,7 +82,7 @@ class TaskGenerator:
         # return index arrays for convert to grid call
         return (pickup_cell_indices, drop_cell_indices)
 
-    def generate_tasks_for_training(self):
+    def generate_random_tasks(self):
 
         if self.num_tasks == 0: 
             return []
