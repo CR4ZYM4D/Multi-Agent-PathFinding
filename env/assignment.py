@@ -34,13 +34,9 @@ from env.grid import CellType
 from env.reachability import Coord, reachable_from
 
 # Imported under TYPE_CHECKING so env/tasks.py can safely import
-# assign_tasks_bipartite without triggering a circular import
+# assign_tasks_bipartite without triggering a circular import.
 if TYPE_CHECKING:
     from env.tasks import Task
-
-
-# Sentinel returned by env.reachability.reachable_from for unreachable cells.
-UNREACHABLE: int = -1
 
 
 class AssignmentMethod(IntEnum):
@@ -63,15 +59,17 @@ _METHOD_ALIASES: dict[str, AssignmentMethod] = {
 }
 
 
-def parse_assignment_method(value: str | int | AssignmentMethod) -> AssignmentMethod:
+def parse_assignment_method(
+    value: str | int | np.integer | AssignmentMethod,
+) -> AssignmentMethod:
     """Convert a config string, integer, or enum into an AssignmentMethod."""
     if isinstance(value, AssignmentMethod):
         return value
 
     # Reject bool explicitly because bool subclasses int in Python.
-    if isinstance(value, int) and not isinstance(value, bool):
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
         try:
-            return AssignmentMethod(value)
+            return AssignmentMethod(int(value))
         except ValueError as exc:
             valid = [f"{m.name.lower()} ({int(m)})" for m in AssignmentMethod]
             raise ValueError(
@@ -89,23 +87,48 @@ def parse_assignment_method(value: str | int | AssignmentMethod) -> AssignmentMe
     )
 
 
-def build_walkable_mask(raw_grid: np.ndarray) -> np.ndarray:
-    """Build a boolean walkable mask from a 2D raw layout array.
-
-    Walls (CellType.WALL == 1) are blocked (False). All other cells-including
-    free space, starts, holding cells, item cells, and drop spots-are walkable.
-    Returns a fresh boolean array without mutating raw_grid.
-    """
+def _validate_raw_grid(raw_grid: np.ndarray) -> np.ndarray:
+    """Validate in O(1) that raw_grid is a non-empty 2D array."""
     grid_arr = np.asarray(raw_grid)
     if grid_arr.ndim != 2 or grid_arr.shape[0] == 0 or grid_arr.shape[1] == 0:
         raise ValueError(
             f"Expected raw_grid to be a non-empty 2D array, got shape {grid_arr.shape}."
         )
+    return grid_arr
+
+
+def _validate_unreachable_cost(unreachable_cost: float) -> float:
+    """Validate that unreachable_cost is a finite positive float."""
+    if (
+        isinstance(unreachable_cost, bool)
+        or not isinstance(unreachable_cost, (int, float, np.number))
+    ):
+        raise ValueError(
+            f"unreachable_cost must be a finite positive float, got {unreachable_cost!r}."
+        )
+    cost = float(unreachable_cost)
+    if not math.isfinite(cost) or cost <= 0.0:
+        raise ValueError(
+            f"unreachable_cost must be a finite positive float, got {unreachable_cost!r}."
+        )
+    return cost
+
+
+def build_walkable_mask(raw_grid: np.ndarray) -> np.ndarray:
+    """Build a boolean walkable mask from a 2D raw layout array.
+
+    Walls (CellType.WALL == 1) are blocked (False). All other cells—including
+    free space, starts, holding cells, item cells, and drop spots—are walkable.
+    Returns a fresh boolean array without mutating raw_grid.
+    """
+    grid_arr = _validate_raw_grid(raw_grid)
     return grid_arr != int(CellType.WALL)
 
 
-def _normalize_start_indexes(start_indexes: np.ndarray | Sequence[Coord]) -> np.ndarray:
-    """Validate and view/copy start_indexes as a read-only (A, 2) int array."""
+def _normalize_start_indexes(
+    start_indexes: np.ndarray | Sequence[Coord],
+) -> np.ndarray:
+    """Validate and return start_indexes as an (A, 2) integer array (never mutated)."""
     starts = np.asarray(start_indexes)
 
     if starts.size == 0:
@@ -127,16 +150,24 @@ def _normalize_start_indexes(start_indexes: np.ndarray | Sequence[Coord]) -> np.
     return starts
 
 
+def _as_int_coord(value: object) -> int:
+    """Convert an integer coordinate element to Python int, rejecting bools/floats."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"Expected integer coordinate value, got {value!r}.")
+    return int(value)
+
+
 def _is_walkable_coord(
     cell: Sequence[int] | Coord,
     height: int,
     width: int,
     walkable: np.ndarray,
 ) -> tuple[bool, int, int]:
-    """Return (is_valid, row, col) with bounds and wall checks."""
+    """Return (is_valid, row, col) with strict type, bounds, and wall checks."""
     if len(cell) != 2:
         raise ValueError(f"Expected a 2-element (row, col) coordinate, got {cell!r}.")
-    r, c = int(cell[0]), int(cell[1])
+    r = _as_int_coord(cell[0])
+    c = _as_int_coord(cell[1])
     is_valid = 0 <= r < height and 0 <= c < width and bool(walkable[r, c])
     return is_valid, r, c
 
@@ -175,11 +206,11 @@ def _task_priority_key(
 
 
 def _compute_task_priority_ranks(tasks: Sequence[Task]) -> np.ndarray:
-    """Return an int64 array ranks of length T in 0..T-1 (0 = highest priority)."""
+    """Return an int64 array of length T in 0..T-1 (0 = highest priority)."""
     n_tasks = len(tasks)
     order = sorted(
         range(n_tasks),
-        key = lambda i: _task_priority_key(i, tasks[i]),
+        key=lambda j: _task_priority_key(j, tasks[j]),
     )
     ranks = np.empty(n_tasks, dtype=np.int64)
     for rank, slot_idx in enumerate(order):
@@ -202,7 +233,7 @@ def build_task_cost_matrix(
 
     Both distances are exact 4-connected BFS shortest paths on the walkable mask
     (via env.reachability.reachable_from). If either leg is unreachable, out of
-    bounds, or on a wall-or if the total cost is >= unreachable_cost-cost[i, j]
+    bounds, or on a wall—or if the total cost is >= unreachable_cost—cost[i, j]
     is set to unreachable_cost and valid_mask[i, j] is False.
 
     Performance note:
@@ -215,50 +246,44 @@ def build_task_cost_matrix(
             - base_cost: float64 array of shape (A, T)
             - valid_mask: bool array of shape (A, T)
     """
-    if not math.isfinite(unreachable_cost) or unreachable_cost <= 0.0:
-        raise ValueError(
-            f"unreachable_cost must be a finite positive float, got {unreachable_cost!r}."
-        )
-
-    walkable = build_walkable_mask(raw_grid)
+    cap = _validate_unreachable_cost(unreachable_cost)
+    grid_arr = _validate_raw_grid(raw_grid)
     starts = _normalize_start_indexes(start_indexes)
 
-    height, width = walkable.shape
     n_agents = len(starts)
     n_tasks = len(tasks)
-
-    base_cost = np.full((n_agents, n_tasks), float(unreachable_cost), dtype=np.float64)
+    base_cost = np.full((n_agents, n_tasks), cap, dtype=np.float64)
     valid_mask = np.zeros((n_agents, n_tasks), dtype=bool)
 
+    # Fast-path empty inputs before allocating the (H, W) walkable mask.
     if n_agents == 0 or n_tasks == 0:
         return base_cost, valid_mask
 
-    # Pre-check all agent starts once so out-of-bounds or wall starts are guarded
-    valid_agent_indices: list[int] = []
-    valid_start_rows: list[int] = []
-    valid_start_cols: list[int] = []
-    for i in range(n_agents):
-        ok, sr, sc = _is_walkable_coord(starts[i], height, width, walkable)
-        if ok:
-            valid_agent_indices.append(i)
-            valid_start_rows.append(sr)
-            valid_start_cols.append(sc)
+    walkable = grid_arr != int(CellType.WALL)
+    height, width = walkable.shape
 
-    if not valid_agent_indices:
+    # Vectorized bounds + wall check for all agent starts.
+    sr = starts[:, 0]
+    sc = starts[:, 1]
+    in_bounds = (sr >= 0) & (sr < height) & (sc >= 0) & (sc < width)
+    valid_starts = np.zeros(n_agents, dtype=bool)
+    valid_starts[in_bounds] = walkable[sr[in_bounds], sc[in_bounds]]
+
+    agent_idx_arr = np.flatnonzero(valid_starts)
+    if agent_idx_arr.size == 0:
         return base_cost, valid_mask
 
-    agent_idx_arr = np.asarray(valid_agent_indices, dtype=np.intp)
-    start_r_arr = np.asarray(valid_start_rows, dtype=np.intp)
-    start_c_arr = np.asarray(valid_start_cols, dtype=np.intp)
+    start_r_arr = sr[agent_idx_arr]
+    start_c_arr = sc[agent_idx_arr]
 
-    # Local cache avoids redundant BFS runs if two tasks share a pick_cell
+    # Local cache avoids redundant BFS runs when multiple tasks share a pick_cell.
     bfs_from_pick_cache: dict[Coord, np.ndarray] = {}
 
     for j, task in enumerate(tasks):
         pick_ok, pr, pc = _is_walkable_coord(task.pick_cell, height, width, walkable)
         drop_ok, dr, dc = _is_walkable_coord(task.drop_cell, height, width, walkable)
         if not pick_ok or not drop_ok:
-            # Dead task leg: column j stays unreachable_cost
+            # Dead task leg: column j stays at unreachable_cost.
             continue
 
         pick_coord: Coord = (pr, pc)
@@ -268,93 +293,77 @@ def build_task_cost_matrix(
             bfs_from_pick_cache[pick_coord] = dist_from_pick
 
         # Check delivery leg first: an unreachable drop_cell invalidates the whole
-        # task so it can never be masked by a short start -> pick leg
+        # task so it can never be masked by a short start -> pick leg.
         d_pick_drop = int(dist_from_pick[dr, dc])
-        if d_pick_drop == UNREACHABLE or d_pick_drop < 0:
+        if d_pick_drop < 0:
             continue
 
-        # Vectorized lookup of dist(start[i], pick[j]) for all valid agents
+        # Vectorized lookup of dist(start[i], pick[j]) for all valid agents.
         d_start_pick = dist_from_pick[start_r_arr, start_c_arr]
-        reachable_agents = d_start_pick >= 0
-        if not np.any(reachable_agents):
+        totals = d_start_pick.astype(np.float64) + float(d_pick_drop)
+        feasible = (d_start_pick >= 0) & (totals < cap)
+        if not np.any(feasible):
             continue
 
-        totals = (d_start_pick[reachable_agents] + d_pick_drop).astype(np.float64)
-        within_cap = totals < unreachable_cost
-        if not np.any(within_cap):
-            continue
-
-        matched_agents = agent_idx_arr[reachable_agents][within_cap]
-        base_cost[matched_agents, j] = totals[within_cap]
+        matched_agents = agent_idx_arr[feasible]
+        base_cost[matched_agents, j] = totals[feasible]
         valid_mask[matched_agents, j] = True
 
     return base_cost, valid_mask
 
 
-def _apply_tiebreak_perturbations(
+def _build_solver_cost_matrix(
     base_cost: np.ndarray,
     valid_mask: np.ndarray,
     task_ranks: np.ndarray,
-    unreachable_cost: float,
 ) -> np.ndarray:
-    """Add strictly sub-unit deterministic tie-break terms to valid entries
+    """Build a well-conditioned cost matrix for linear_sum_assignment.
 
-    Lexicographic hierarchy preserved without ever overriding a 1-step integer
-    difference in total travel distance:
-        1. Minimize total travel distance (and maximize feasible matches).
-        2. Prefer selecting tasks with lower priority rank (lower urgency, then
-           lower deadline, then lower slot index) - decisive when A < T or when
-           not all tasks can be served.
-        3. When total distance and selected task ranks still tie (e.g., A == T
-           with equal-sum swaps), prefer giving shorter paths to higher-priority
-           tasks, provided float64 precision has safe headroom above ULP noise.
+    1. Replaces invalid entries with a tight Big-M penalty:
+           big_m = min(A, T) * (max_valid + 1.0) + 1.0
+       This guarantees maximum valid matching cardinality even when the caller's
+       unreachable_cost is small, while keeping float64 dual variables compact
+       even when unreachable_cost is very large.
+    2. Adds strictly sub-unit deterministic tie-break terms to valid entries:
+       - Level 1 (primary): maximum valid matches, then minimum integer travel sum.
+       - Level 2: minimize sum of selected task priority ranks (lower urgency,
+         then lower deadline, then lower slot index) — breaks ties when A < T
+         or not all tasks can be served.
+       - Level 3: when total distance and rank sum still tie (e.g. equal-sum
+         swaps when A == T), assign shorter paths to higher-priority tasks.
     """
-    solve_cost = base_cost.copy()
-    if not np.any(valid_mask):
-        return solve_cost
-
     n_agents, n_tasks = base_cost.shape
     max_matches = min(n_agents, n_tasks)
     max_valid = float(base_cost[valid_mask].max())
 
-    # Keep total perturbation strictly below both 1.0 (integer distance step)
-    # and the gap to unreachable_cost so valid edges never cross the threshold
-    headroom = min(1.0, float(unreachable_cost) - max_valid)
-    if headroom <= 0.0:
+    # Tight Big-M: strictly exceeds the worst possible sum of max_matches valid
+    # edges (each perturbed by < 0.5), so no valid edge is ever dropped in favor
+    # of an invalid one.
+    big_m = float(max_matches) * (max_valid + 1.0) + 1.0
+    solve_cost = np.where(valid_mask, base_cost, big_m).astype(np.float64)
+
+    if n_tasks <= 1:
         return solve_cost
 
-    # Level 2: task-selection priority perturbation
-    # Sum across at most max_matches pairs is <= max_matches * (T - 1) * eps_rank < 0.25 * headroom
-    eps_rank = (0.25 * headroom) / float(max_matches * n_tasks)
-    rank_penalty = eps_rank * task_ranks.astype(np.float64)[np.newaxis, :]
+    # Safe float64 floor above rounding noise at the solver's dual scale (~big_m).
+    min_safe_eps = 1e3 * float(np.finfo(np.float64).eps) * max(big_m, 1.0)
 
-    # Level 3: prefer giving higher-priority tasks (larger weight = T - 1 - rank)
-    # shorter paths when both total distance and selected task ranks tie
-    # Bounded below 0.25 * eps_rank so it can never override a 1-rank difference
-    max_leg_sum = float(max_matches * max(1, n_tasks - 1)) * max(1.0, max_valid)
+    # Level 2: total rank perturbation across <= max_matches edges is strictly < 0.25.
+    eps_rank = 0.25 / float(max_matches * n_tasks)
+    if eps_rank <= min_safe_eps:
+        return solve_cost
+
+    perturbation = eps_rank * task_ranks.astype(np.float64)[np.newaxis, :]
+
+    # Level 3: total path-priority perturbation is strictly <= 0.25 * eps_rank,
+    # so it can never override a 1-rank difference or a 1-step distance difference.
+    max_leg_sum = float(max_matches * (n_tasks - 1)) * max(1.0, max_valid)
     eps_leg = (0.25 * eps_rank) / max_leg_sum
-
-    # Only include Level 3 if it sits comfortably above float64 rounding noise
-    # at the solver's dual-variable scale (~max(unreachable_cost, max_valid))
-    dual_scale = max(float(unreachable_cost), max_valid, 1.0)
-    min_safe_eps = 1e3 * float(np.finfo(np.float64).eps) * dual_scale
-
-    if eps_leg > min_safe_eps and n_tasks > 1:
+    if eps_leg > min_safe_eps:
         urgency_weight = (n_tasks - 1 - task_ranks).astype(np.float64)[np.newaxis, :]
-        leg_penalty = eps_leg * urgency_weight * base_cost
-        solve_cost = np.where(
-            valid_mask,
-            base_cost + rank_penalty + leg_penalty,
-            solve_cost,
-        )
-    else:
-        solve_cost = np.where(
-            valid_mask,
-            base_cost + rank_penalty,
-            solve_cost,
-        )
+        perturbation = perturbation + eps_leg * urgency_weight * base_cost
 
-    return solve_cost
+    return np.where(valid_mask, base_cost + perturbation, solve_cost)
 
 
 def assign_tasks_bipartite(
@@ -364,7 +373,7 @@ def assign_tasks_bipartite(
     *,
     unreachable_cost: float = 1e6,
 ) -> list[int | None]:
-    """Globally optimal one-time bipartite assignment via linear_sum_assignment
+    """Globally optimal one-time bipartite assignment via linear_sum_assignment.
 
     Args:
         raw_grid: (H, W) base layout array where CellType.WALL (1) is blocked
@@ -374,54 +383,33 @@ def assign_tasks_bipartite(
         tasks: Sequence of T Task objects providing pick_cell, drop_cell, and
             optional urgency / deadline fields for tie-breaking.
         unreachable_cost: Finite sentinel/penalty cost for disconnected legs
-            (default 1e6). Matched pairs with non-finite cost or base cost >=
-            unreachable_cost are dropped to None.
+            (default 1e6). Pairs with base cost >= unreachable_cost are dropped
+            to None.
 
     Returns:
         list[int | None] of length A where assignments[i] == j assigns agent i
         to task slot j (tasks[j]), and None marks unmatched agents (A > T,
         out-of-bounds/wall starts, disconnected starts, or dead task legs).
     """
-    starts = _normalize_start_indexes(start_indexes)
-    n_agents = len(starts)
-    n_tasks = len(tasks)
-
-    # Fast-path empty inputs while still validating raw_grid & unreachable_cost
-    build_walkable_mask(raw_grid)
-    if not math.isfinite(unreachable_cost) or unreachable_cost <= 0.0:
-        raise ValueError(
-            f"unreachable_cost must be a finite positive float, got {unreachable_cost!r}."
-        )
-    if n_agents == 0 or n_tasks == 0:
-        return [None] * n_agents
-
     base_cost, valid_mask = build_task_cost_matrix(
         raw_grid,
-        starts,
+        start_indexes,
         tasks,
         unreachable_cost=unreachable_cost,
     )
-
+    n_agents, n_tasks = base_cost.shape
     assignments: list[int | None] = [None] * n_agents
-    if not np.any(valid_mask):
+    if n_agents == 0 or n_tasks == 0 or not np.any(valid_mask):
         return assignments
 
     task_ranks = _compute_task_priority_ranks(tasks)
-    solve_cost = _apply_tiebreak_perturbations(
-        base_cost,
-        valid_mask,
-        task_ranks,
-        unreachable_cost,
-    )
-
+    solve_cost = _build_solver_cost_matrix(base_cost, valid_mask, task_ranks)
     row_ind, col_ind = linear_sum_assignment(solve_cost)
 
-    for r, c in zip(row_ind, col_ind):
-        i, j = int(r), int(c)
-        cost_ij = float(base_cost[i, j])
-        if valid_mask[i, j] and math.isfinite(cost_ij) and cost_ij < unreachable_cost:
+    for i, j in zip(row_ind.tolist(), col_ind.tolist()):
+        if valid_mask[i, j]:
             # Swap to tasks[j].task_id here if downstream expects Task.task_id
-            # instead of the 0-based slot index j
+            # instead of the 0-based slot index j.
             assignments[i] = j
 
     return assignments
@@ -437,41 +425,31 @@ def assign_tasks_nearest_greedy(
     """Global-minimum greedy assignment using the same cost & tie-break rules.
 
     Sorts all reachable (agent, task) pairs by ascending
-    (travel_cost, task_priority_rank, agent_index, task_index) and commits
-    the cheapest available pair whose agent and task are both unassigned.
+    (travel_cost, task_priority_rank, agent_index) and commits the cheapest
+    available pair whose agent and task are both unassigned.
     """
-    starts = _normalize_start_indexes(start_indexes)
-    n_agents = len(starts)
-    n_tasks = len(tasks)
-
-    build_walkable_mask(raw_grid)
-    if not math.isfinite(unreachable_cost) or unreachable_cost <= 0.0:
-        raise ValueError(
-            f"unreachable_cost must be a finite positive float, got {unreachable_cost!r}."
-        )
-    if n_agents == 0 or n_tasks == 0:
-        return [None] * n_agents
-
     base_cost, valid_mask = build_task_cost_matrix(
         raw_grid,
-        starts,
+        start_indexes,
         tasks,
         unreachable_cost=unreachable_cost,
     )
-
+    n_agents, n_tasks = base_cost.shape
     assignments: list[int | None] = [None] * n_agents
-    if not np.any(valid_mask):
+    if n_agents == 0 or n_tasks == 0 or not np.any(valid_mask):
         return assignments
 
     task_ranks = _compute_task_priority_ranks(tasks)
 
-    # Gather all feasible edges: (distance, priority_rank, agent_idx, task_idx)
     valid_rows, valid_cols = np.nonzero(valid_mask)
-    candidates: list[tuple[float, int, int, int]] = [
-        (float(base_cost[int(i), int(j)]), int(task_ranks[int(j)]), int(i), int(j))
-        for i, j in zip(valid_rows, valid_cols)
-    ]
-    candidates.sort()
+    candidates = sorted(
+        zip(
+            base_cost[valid_rows, valid_cols].tolist(),
+            task_ranks[valid_cols].tolist(),
+            valid_rows.tolist(),
+            valid_cols.tolist(),
+        )
+    )
 
     used_agent = [False] * n_agents
     used_task = [False] * n_tasks
@@ -504,35 +482,21 @@ def assign_tasks_random(
     Agents are visited in a random permutation and each is matched uniformly at
     random to one of its still-unassigned reachable tasks (or None if none exist).
     """
-    starts = _normalize_start_indexes(start_indexes)
-    n_agents = len(starts)
-    n_tasks = len(tasks)
-
-    build_walkable_mask(raw_grid)
-    if not math.isfinite(unreachable_cost) or unreachable_cost <= 0.0:
-        raise ValueError(
-            f"unreachable_cost must be a finite positive float, got {unreachable_cost!r}."
-        )
-    if n_agents == 0 or n_tasks == 0:
-        return [None] * n_agents
-
     _, valid_mask = build_task_cost_matrix(
         raw_grid,
-        starts,
+        start_indexes,
         tasks,
         unreachable_cost=unreachable_cost,
     )
-
+    n_agents, n_tasks = valid_mask.shape
     assignments: list[int | None] = [None] * n_agents
-    if not np.any(valid_mask):
+    if n_agents == 0 or n_tasks == 0 or not np.any(valid_mask):
         return assignments
 
     generator = rng if rng is not None else np.random.default_rng()
-    agent_order = generator.permutation(n_agents)
     available_tasks = np.ones(n_tasks, dtype=bool)
 
-    for i_raw in agent_order:
-        i = int(i_raw)
+    for i in generator.permutation(n_agents).tolist():
         feasible_slots = np.flatnonzero(valid_mask[i] & available_tasks)
         if feasible_slots.size == 0:
             continue
@@ -553,44 +517,80 @@ def compute_assignment_cost(
 ) -> float:
     """Compute the sum of two-leg travel costs for all non-None matched pairs.
 
-    Useful in unit tests (verifying optimality against brute force) and metrics.
-    Raises ValueError if an assignment violates uniqueness or points to an
-    unreachable/invalid leg.
+    Runs BFS only for the unique pick cells of matched tasks (zero BFS if all
+    assignments are None). Raises ValueError if an assignment violates
+    uniqueness or points to an unreachable/invalid leg.
     """
+    cap = _validate_unreachable_cost(unreachable_cost)
+    grid_arr = _validate_raw_grid(raw_grid)
     starts = _normalize_start_indexes(start_indexes)
-    if len(assignments) != len(starts):
+
+    n_agents = len(starts)
+    n_tasks = len(tasks)
+    if len(assignments) != n_agents:
         raise ValueError(
-            f"Expected assignments of length {len(starts)}, got {len(assignments)}."
+            f"Expected assignments of length {n_agents}, got {len(assignments)}."
         )
 
-    base_cost, valid_mask = build_task_cost_matrix(
-        raw_grid,
-        starts,
-        tasks,
-        unreachable_cost=unreachable_cost,
-    )
-
+    # Validate slot indices and uniqueness before doing any grid/BFS work.
+    matched_pairs: list[tuple[int, int]] = []
     seen_tasks: set[int] = set()
-    total = 0.0
-    n_tasks = len(tasks)
-
     for i, slot in enumerate(assignments):
         if slot is None:
             continue
-        if not isinstance(slot, (int, np.integer)) or isinstance(slot, bool):
+        if isinstance(slot, bool) or not isinstance(slot, (int, np.integer)):
             raise ValueError(f"Invalid task slot {slot!r} for agent {i}.")
         j = int(slot)
         if not (0 <= j < n_tasks):
             raise ValueError(f"Task slot {j} out of range [0, {n_tasks}).")
         if j in seen_tasks:
             raise ValueError(f"Task slot {j} is assigned to more than one agent.")
-        if not valid_mask[i, j]:
-            raise ValueError(
-                f"Assigned pair (agent={i}, task_slot={j}) is unreachable or exceeds " +
-                f"unreachable_cost ({unreachable_cost})."
-            )
         seen_tasks.add(j)
-        total += float(base_cost[i, j])
+        matched_pairs.append((i, j))
+
+    if not matched_pairs:
+        return 0.0
+
+    walkable = grid_arr != int(CellType.WALL)
+    height, width = walkable.shape
+    bfs_from_pick_cache: dict[Coord, np.ndarray] = {}
+    total = 0.0
+
+    for i, j in matched_pairs:
+        sr, sc = int(starts[i, 0]), int(starts[i, 1])
+        if not (0 <= sr < height and 0 <= sc < width and bool(walkable[sr, sc])):
+            raise ValueError(
+                f"Assigned agent {i} has invalid or blocked start ({sr}, {sc})."
+            )
+
+        task = tasks[j]
+        pick_ok, pr, pc = _is_walkable_coord(task.pick_cell, height, width, walkable)
+        drop_ok, dr, dc = _is_walkable_coord(task.drop_cell, height, width, walkable)
+        if not pick_ok or not drop_ok:
+            raise ValueError(
+                f"Assigned task slot {j} has an out-of-bounds or wall endpoint."
+            )
+
+        pick_coord: Coord = (pr, pc)
+        dist_from_pick = bfs_from_pick_cache.get(pick_coord)
+        if dist_from_pick is None:
+            _, dist_from_pick = reachable_from(walkable, (pick_coord,))
+            bfs_from_pick_cache[pick_coord] = dist_from_pick
+
+        d_start_pick = int(dist_from_pick[sr, sc])
+        d_pick_drop = int(dist_from_pick[dr, dc])
+        if d_start_pick < 0 or d_pick_drop < 0:
+            raise ValueError(
+                f"Assigned pair (agent={i}, task_slot={j}) has a disconnected leg."
+            )
+
+        pair_cost = float(d_start_pick + d_pick_drop)
+        if pair_cost >= cap:
+            raise ValueError(
+                f"Assigned pair (agent={i}, task_slot={j}) cost ({pair_cost}) "
+                f"meets or exceeds unreachable_cost ({cap})."
+            )
+        total += pair_cost
 
     return total
 
@@ -679,7 +679,7 @@ ASSIGNER_REGISTRY: dict[AssignmentMethod, type[Assigner]] = {
 }
 
 
-def create_assigner(method: str | int | AssignmentMethod) -> Assigner:
+def create_assigner(method: str | int | np.integer | AssignmentMethod) -> Assigner:
     """Factory that builds an Assigner from a tasks.yaml string, int, or enum."""
     parsed = parse_assignment_method(method)
     return ASSIGNER_REGISTRY[parsed]()
